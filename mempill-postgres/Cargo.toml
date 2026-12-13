@@ -31,7 +31,7 @@ chrono        = { workspace = true }
 thiserror     = { workspace = true }
 
 [dev-dependencies]
-testcontainers-modules = { version = "0.15", features = ["postgres", "blocking", "watchdog"] }
+testcontainers-modules = { version = "0.15", features = ["postgres", "blocking"] }
 mempill-core = { path = "../mempill-core", version = "0.4.0", features = ["test-support"] }
 tokio = { workspace = true, features = ["rt", "macros"] }
 
@@ -83,6 +83,11 @@ required-features = ["postgres-integration"]
 [[test]]
 name = "postgres_query_subject_index_plan"
 path = "tests/postgres_query_subject_index_plan.rs"
+required-features = ["postgres-integration"]
+
+[[test]]
+name = "postgres_host_port"
+path = "tests/postgres_host_port.rs"
 required-features = ["postgres-integration"]
 
 [[test]]

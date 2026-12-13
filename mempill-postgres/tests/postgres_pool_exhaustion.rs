@@ -10,33 +10,14 @@ use std::time::{Duration, Instant};
 use mempill_core::ports::persistence::PersistencePort;
 use mempill_postgres::{PoolConfig, PostgresPersistenceStore, PostgresStoreError};
 use mempill_types::identity::{AgentId, ClaimRef};
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::SyncRunner;
-use testcontainers_modules::testcontainers::ImageExt;
+
+mod common;
 
 const PG_TAG: &str = "16";
 
-fn start_pg() -> (
-    testcontainers_modules::testcontainers::Container<Postgres>,
-    String,
-) {
-    let node = Postgres::default()
-        .with_tag(PG_TAG)
-        .start()
-        .unwrap_or_else(|e| panic!("testcontainers: failed to start postgres:{PG_TAG} — {e}"));
-    let host = node
-        .get_host()
-        .unwrap_or_else(|e| panic!("testcontainers: get_host — {e}"));
-    let port = node
-        .get_host_port_ipv4(5432)
-        .unwrap_or_else(|e| panic!("testcontainers: get_host_port_ipv4 — {e}"));
-    let conn_str = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-    (node, conn_str)
-}
-
 #[test]
 fn pool_exhaustion_third_operation_times_out_with_clean_typed_error() {
-    let (_node, conn_str) = start_pg();
+    let (_node, conn_str) = common::start_pg(PG_TAG);
 
     const MAX_SIZE: u32 = 2;
     let timeout = Duration::from_secs(2);

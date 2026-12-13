@@ -7,6 +7,27 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 Version headings are dated at publish time. A version with no date and the
 `— Unreleased` suffix is on `main` but has not yet been published to crates.io/PyPI.
 
+## [Unreleased]
+
+### Changed (Breaking)
+
+- **`mempill-mcp`: removed the no-op `confidence_valid_time` parameter from the
+  `ingest_claim` tool.** The parameter was never persisted or read back; storage only
+  ever used `valid_time["valid_time_confidence"]`. Clients passing `confidence_valid_time`
+  must drop it and use `valid_time.valid_time_confidence` (inside the `valid_time` dict)
+  instead.
+
+### Fixed
+
+- **Postgres test harness is robust against local port clashes.** `mempill-postgres` integration
+  tests now choose the container's host port themselves, from 20000-48999, and only use a port
+  that no other local program listens on (checked on 127.0.0.1 and 0.0.0.0), instead of letting
+  Docker Desktop assign one that could belong to another program. The harness also waits (up to
+  30 s) for Postgres to accept connections before constructing the store. The testcontainers
+  `watchdog` feature is removed from the dev-dependencies (it pulled in `conquer-once`, which
+  panicked during parallel first starts); as a side effect, Ctrl-C no longer auto-reaps test
+  containers. Test-only; no production code changed.
+
 ## [0.4.0] — 2026-09-20
 
 ### Changed (Breaking)
