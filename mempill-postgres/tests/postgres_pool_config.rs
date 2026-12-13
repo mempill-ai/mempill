@@ -13,36 +13,15 @@
 use std::time::Duration;
 
 use mempill_postgres::{PoolConfig, PostgresPersistenceStore, PostgresStoreError};
-use testcontainers_modules::postgres::Postgres;
-use testcontainers_modules::testcontainers::runners::SyncRunner;
-use testcontainers_modules::testcontainers::ImageExt;
+
+mod common;
 
 const PG_TAG: &str = "16";
-
-fn start_pg() -> (
-    testcontainers_modules::testcontainers::Container<Postgres>,
-    String,
-) {
-    let node = Postgres::default()
-        .with_tag(PG_TAG)
-        .start()
-        .unwrap_or_else(|e| panic!("testcontainers: failed to start postgres:{PG_TAG} — {e}"));
-
-    let host = node
-        .get_host()
-        .unwrap_or_else(|e| panic!("testcontainers: get_host for postgres:{PG_TAG} — {e}"));
-    let port = node
-        .get_host_port_ipv4(5432)
-        .unwrap_or_else(|e| panic!("testcontainers: get_host_port_ipv4 for postgres:{PG_TAG} — {e}"));
-
-    let conn_str = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
-    (node, conn_str)
-}
 
 /// AC-003-2: omitting pool config preserves current default behavior.
 #[test]
 fn new_uses_default_pool_settings_matching_v0_3_hardcoded_values() {
-    let (_node, conn_str) = start_pg();
+    let (_node, conn_str) = common::start_pg(PG_TAG);
 
     let store = PostgresPersistenceStore::new(&conn_str)
         .unwrap_or_else(|e| panic!("PostgresPersistenceStore::new failed — {e}"));
@@ -56,7 +35,7 @@ fn new_uses_default_pool_settings_matching_v0_3_hardcoded_values() {
 /// pool's own reported config, not just that construction succeeded.
 #[test]
 fn with_pool_config_applies_custom_max_size_and_timeout_to_the_pool() {
-    let (_node, conn_str) = start_pg();
+    let (_node, conn_str) = common::start_pg(PG_TAG);
 
     let custom = PoolConfig {
         max_size: 7,
