@@ -4,67 +4,72 @@
 //! builds a `PostgresPersistenceStore`, and runs the caller's closure against it.
 //! The container is dropped at the end of the closure (RAII via testcontainers).
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::collections::HashSet;
+use std::hash::{BuildHasher, Hasher};
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use mempill_postgres::{PostgresPersistenceStore, PostgresStoreError};
+use mempill_postgres::PostgresPersistenceStore;
 use postgres::{Client, NoTls};
 use testcontainers_modules::postgres::Postgres;
+use testcontainers_modules::testcontainers::core::ContainerPort;
 use testcontainers_modules::testcontainers::runners::SyncRunner;
-use testcontainers_modules::testcontainers::{Container, ImageExt, TestcontainersError};
+use testcontainers_modules::testcontainers::{Container, ImageExt};
 
 const READY_DEADLINE: Duration = Duration::from_secs(30);
 const READY_BACKOFF: Duration = Duration::from_millis(250);
-const PORT_DEADLINE: Duration = Duration::from_secs(10);
-const PORT_BACKOFF: Duration = Duration::from_millis(200);
 
-/// Upper bound on containers booting at the same time within one test binary.
-/// Tests run in parallel, but only the boot (container start, port wait, store build)
-/// is throttled; test bodies run unthrottled once their store is built.
-const MAX_CONCURRENT_BOOTS: usize = 8;
+/// Host ports are drawn from below the macOS ephemeral range (49152-65535).
+const PORT_RANGE_START: u16 = 20000;
+const PORT_RANGE_END: u16 = 48999;
+const PORT_PICK_TRIES: u32 = 500;
 
-/// Counting gate over container boots: `in_flight` is the number of live permits.
-struct BootGate {
-    in_flight: Mutex<usize>,
-    freed: Condvar,
-}
+/// Ports already handed out by this process; containers started by parallel tests
+/// must never share one.
+static HANDED_OUT: Mutex<Option<HashSet<u16>>> = Mutex::new(None);
 
-static BOOT_GATE: BootGate = BootGate {
-    in_flight: Mutex::new(0),
-    freed: Condvar::new(),
-};
-
-/// Lock ignoring poisoning. The critical sections only touch a counter, so a poisoned
-/// lock still holds a consistent value; a panicking test must not wedge the other tests.
-fn lock_gate() -> MutexGuard<'static, usize> {
-    BOOT_GATE.in_flight.lock().unwrap_or_else(|e| e.into_inner())
-}
-
-/// RAII boot permit. Dropping it (including while unwinding from a panic) frees one slot
-/// and wakes one waiting boot.
-struct BootPermit;
-
-fn acquire_boot_permit() -> BootPermit {
-    let mut in_flight = lock_gate();
-    while *in_flight >= MAX_CONCURRENT_BOOTS {
-        in_flight = BOOT_GATE.freed.wait(in_flight).unwrap_or_else(|e| e.into_inner());
+/// True if nothing on this machine is listening on `port`.
+///
+/// Docker Desktop publishes a port without noticing a local program that listens on
+/// 127.0.0.1:port only, after which tests would talk to that program instead of the
+/// container. Both bind addresses are tried, one after the other: a 127.0.0.1-only
+/// listener is invisible to a 0.0.0.0 bind (std sets SO_REUSEADDR on macOS).
+#[allow(dead_code)] // used by every binary through pick_host_port; also tested directly
+pub fn host_port_is_free(port: u16) -> bool {
+    match TcpListener::bind(("127.0.0.1", port)) {
+        Ok(l) => drop(l),
+        Err(_) => return false,
     }
-    *in_flight += 1;
-    BootPermit
+    TcpListener::bind(("0.0.0.0", port)).is_ok()
 }
 
-impl Drop for BootPermit {
-    fn drop(&mut self) {
-        {
-            let mut in_flight = lock_gate();
-            *in_flight -= 1;
+/// Pick a host port in 20000-48999 that is free on this machine and was not handed out
+/// before by this process.
+///
+/// Panics if no free port is found within the bounded number of tries.
+#[allow(dead_code)]
+pub fn pick_host_port() -> u16 {
+    let span = u64::from(PORT_RANGE_END - PORT_RANGE_START) + 1;
+    let state = std::collections::hash_map::RandomState::new();
+    let mut handed_out = HANDED_OUT.lock().unwrap_or_else(|e| e.into_inner());
+    let handed_out = handed_out.get_or_insert_with(HashSet::new);
+    for attempt in 0..PORT_PICK_TRIES {
+        let mut h = state.build_hasher();
+        h.write_u32(attempt);
+        let port = PORT_RANGE_START + (h.finish() % span) as u16;
+        if !handed_out.contains(&port) && host_port_is_free(port) {
+            handed_out.insert(port);
+            return port;
         }
-        BOOT_GATE.freed.notify_one();
     }
+    panic!(
+        "no free host port in {PORT_RANGE_START}-{PORT_RANGE_END} after {PORT_PICK_TRIES} tries"
+    );
 }
 
-/// Wait until the container's DB accepts a TCP connection, then build the store.
+/// Wait until the container's DB accepts a connection, then build the store.
 ///
 /// The postgres image's entrypoint runs a temporary server during initdb and
 /// restarts the real one, so a container can be "started" before it accepts
@@ -86,82 +91,32 @@ fn connect_with_retry(conn_str: &str, tag: &str) -> Arc<PostgresPersistenceStore
         }
     }
 
-    Arc::new(store_with_retry(conn_str, tag))
+    Arc::new(PostgresPersistenceStore::new(conn_str).unwrap_or_else(|e| {
+        panic!("PostgresPersistenceStore::new failed for postgres:{tag} — {e}")
+    }))
 }
 
-/// Construct the store, retrying only on r2d2 pool-build timeouts.
-///
-/// `PostgresPersistenceStore::new` builds its pool eagerly, so every connection must
-/// be established within the pool's connection timeout. Under Docker Desktop load this
-/// can miss even after the probe succeeded. Migrations are idempotent (refinery), so
-/// re-running `new` is safe. Any other error panics immediately.
-///
-/// Panics with the last error and attempt count if the deadline passes.
-pub fn store_with_retry(conn_str: &str, tag: &str) -> PostgresPersistenceStore {
-    let deadline = Instant::now() + READY_DEADLINE;
-    let mut attempts: u32 = 0;
-    loop {
-        attempts += 1;
-        match PostgresPersistenceStore::new(conn_str) {
-            Ok(store) => return store,
-            Err(e @ PostgresStoreError::Pool(_)) => {
-                if Instant::now() >= deadline {
-                    panic!(
-                        "PostgresPersistenceStore::new failed for postgres:{tag} — \
-                         pool error after {attempts} attempts within {READY_DEADLINE:?}: {e}"
-                    );
-                }
-                thread::sleep(READY_BACKOFF);
-            }
-            Err(e) => panic!(
-                "PostgresPersistenceStore::new failed for postgres:{tag} — \
-                 migration or pool error: {e}"
-            ),
-        }
-    }
-}
-
-/// Read the host port mapped to 5432, waiting for Docker to publish it.
-///
-/// Under Docker Desktop, with many containers starting in parallel, the port map
-/// can lag behind `start()` returning, so `PortNotExposed` is retried until the
-/// deadline. Any other error fails immediately.
-fn host_port_with_retry(node: &Container<Postgres>, tag: &str) -> u16 {
-    let deadline = Instant::now() + PORT_DEADLINE;
-    loop {
-        match node.get_host_port_ipv4(5432) {
-            Ok(port) => return port,
-            Err(e @ TestcontainersError::PortNotExposed { .. }) => {
-                if Instant::now() >= deadline {
-                    panic!("postgres:{tag} did not publish port 5432 within {PORT_DEADLINE:?}: {e}");
-                }
-                thread::sleep(PORT_BACKOFF);
-            }
-            Err(e) => panic!("testcontainers: get_host_port_ipv4 for postgres:{tag} — {e}"),
-        }
-    }
-}
-
-/// Start a `postgres:<tag>` container and return it with its connection string.
-fn start_pg(tag: &str) -> (Container<Postgres>, String) {
+/// Start a `postgres:<tag>` container on a host port no other local program uses and
+/// return it with its connection string.
+#[allow(dead_code)] // shared helper — dead-code analysis is per test binary
+pub fn start_pg(tag: &str) -> (Container<Postgres>, String) {
+    let port = pick_host_port();
     let node = Postgres::default()
         .with_tag(tag)
+        .with_mapped_port(port, ContainerPort::Tcp(5432))
         .start()
         .unwrap_or_else(|e| panic!("testcontainers: failed to start postgres:{tag} — {e}"));
 
     let host = node
         .get_host()
         .unwrap_or_else(|e| panic!("testcontainers: get_host for postgres:{tag} — {e}"));
-    let port = host_port_with_retry(&node, tag);
 
     let conn_str = format!("postgresql://postgres:postgres@{host}:{port}/postgres");
     (node, conn_str)
 }
 
-/// Start a `postgres:<tag>` container and build its store under a boot permit.
-/// The permit is released before returning, so the caller's test body runs unthrottled.
+/// Start a `postgres:<tag>` container and build its store.
 fn boot_store(tag: &str) -> (Container<Postgres>, String, Arc<PostgresPersistenceStore>) {
-    let _permit = acquire_boot_permit();
     let (node, conn_str) = start_pg(tag);
     let store = connect_with_retry(&conn_str, tag);
     (node, conn_str, store)

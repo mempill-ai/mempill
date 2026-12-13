@@ -22,6 +22,7 @@ use mempill_types::{
     time::{TransactionTime, ValidTime},
     DateGranularity, HistoryEntryStatus,
 };
+use mempill_postgres::PostgresPersistenceStore;
 use std::sync::Arc;
 
 fn run_reopen_scenario(pg_tag: &str) {
@@ -91,7 +92,7 @@ fn run_reopen_scenario(pg_tag: &str) {
         drop(store1);
 
         // ── Phase 2: open a BRAND NEW PostgresPersistenceStore on the SAME database ──
-        let store2 = Arc::new(common::store_with_retry(&conn_str, pg_tag));
+        let store2 = Arc::new(PostgresPersistenceStore::new(&conn_str).expect("reopen store"));
 
         let uc = QueryHistoryUseCase::new(Arc::clone(&store2), None::<Arc<NoOpVector>>, EngineConfig::default());
         let now = chrono::DateTime::<chrono::Utc>::from_timestamp(1_700_000_000, 0).unwrap(); // 2023-11-14, well after start2

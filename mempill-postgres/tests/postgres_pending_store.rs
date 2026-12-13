@@ -205,7 +205,7 @@ fn run_durability_new_store(store: Arc<PostgresPersistenceStore>, conn_str: Stri
 
     // Build a BRAND NEW PostgresPersistenceStore over the SAME connection string.
     // This proves the row is DB-authoritative — no in-process state required.
-    let store2 = Arc::new(common::store_with_retry(&conn_str, "reopen"));
+    let store2 = Arc::new(PostgresPersistenceStore::new(&conn_str).expect("reopen store"));
     let pending2: PostgresPendingStore = store2.pending_store();
 
     let fetched = pending2.get_pending(handle_id).expect("get_pending on new store must not error");
