@@ -58,6 +58,8 @@ stays Docker-free):
 cargo test -p mempill-postgres --features postgres-integration
 ```
 
+On a heavily loaded machine, `-- --test-threads=8` limits parallelism further.
+
 An interrupted run (Ctrl-C / SIGTERM) does not remove its `postgres:<tag>` containers
 automatically (the testcontainers `watchdog` is not enabled); normal completion still removes them.
 To sweep leftovers, run:

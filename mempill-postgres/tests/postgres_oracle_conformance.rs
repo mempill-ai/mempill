@@ -245,10 +245,7 @@ fn run_08b_orphan(conn_str: &str) {
         let agent_name = "pg-oc-orphan-agent";
         let agent = AgentId(agent_name.into());
 
-        let persistence = Arc::new(
-            PostgresPersistenceStore::new(&conn_str)
-                .expect("PostgresPersistenceStore for orphan test must open"),
-        );
+        let persistence = Arc::new(common::store_with_retry(&conn_str, "reopen"));
 
         let now = chrono::Utc::now();
 

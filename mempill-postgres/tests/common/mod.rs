@@ -4,7 +4,7 @@
 //! builds a `PostgresPersistenceStore`, and runs the caller's closure against it.
 //! The container is dropped at the end of the closure (RAII via testcontainers).
 
-use std::sync::Arc;
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -18,6 +18,51 @@ const READY_DEADLINE: Duration = Duration::from_secs(30);
 const READY_BACKOFF: Duration = Duration::from_millis(250);
 const PORT_DEADLINE: Duration = Duration::from_secs(10);
 const PORT_BACKOFF: Duration = Duration::from_millis(200);
+
+/// Upper bound on containers booting at the same time within one test binary.
+/// Tests run in parallel, but only the boot (container start, port wait, store build)
+/// is throttled; test bodies run unthrottled once their store is built.
+const MAX_CONCURRENT_BOOTS: usize = 8;
+
+/// Counting gate over container boots: `in_flight` is the number of live permits.
+struct BootGate {
+    in_flight: Mutex<usize>,
+    freed: Condvar,
+}
+
+static BOOT_GATE: BootGate = BootGate {
+    in_flight: Mutex::new(0),
+    freed: Condvar::new(),
+};
+
+/// Lock ignoring poisoning. The critical sections only touch a counter, so a poisoned
+/// lock still holds a consistent value; a panicking test must not wedge the other tests.
+fn lock_gate() -> MutexGuard<'static, usize> {
+    BOOT_GATE.in_flight.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// RAII boot permit. Dropping it (including while unwinding from a panic) frees one slot
+/// and wakes one waiting boot.
+struct BootPermit;
+
+fn acquire_boot_permit() -> BootPermit {
+    let mut in_flight = lock_gate();
+    while *in_flight >= MAX_CONCURRENT_BOOTS {
+        in_flight = BOOT_GATE.freed.wait(in_flight).unwrap_or_else(|e| e.into_inner());
+    }
+    *in_flight += 1;
+    BootPermit
+}
+
+impl Drop for BootPermit {
+    fn drop(&mut self) {
+        {
+            let mut in_flight = lock_gate();
+            *in_flight -= 1;
+        }
+        BOOT_GATE.freed.notify_one();
+    }
+}
 
 /// Wait until the container's DB accepts a TCP connection, then build the store.
 ///
@@ -52,7 +97,7 @@ fn connect_with_retry(conn_str: &str, tag: &str) -> Arc<PostgresPersistenceStore
 /// re-running `new` is safe. Any other error panics immediately.
 ///
 /// Panics with the last error and attempt count if the deadline passes.
-fn store_with_retry(conn_str: &str, tag: &str) -> PostgresPersistenceStore {
+pub fn store_with_retry(conn_str: &str, tag: &str) -> PostgresPersistenceStore {
     let deadline = Instant::now() + READY_DEADLINE;
     let mut attempts: u32 = 0;
     loop {
@@ -113,6 +158,15 @@ fn start_pg(tag: &str) -> (Container<Postgres>, String) {
     (node, conn_str)
 }
 
+/// Start a `postgres:<tag>` container and build its store under a boot permit.
+/// The permit is released before returning, so the caller's test body runs unthrottled.
+fn boot_store(tag: &str) -> (Container<Postgres>, String, Arc<PostgresPersistenceStore>) {
+    let _permit = acquire_boot_permit();
+    let (node, conn_str) = start_pg(tag);
+    let store = connect_with_retry(&conn_str, tag);
+    (node, conn_str, store)
+}
+
 /// Start a `postgres:<tag>` container, construct an `Arc<PostgresPersistenceStore>`,
 /// and invoke `body`. The container lives for the duration of `body`.
 ///
@@ -122,8 +176,7 @@ pub fn with_pg<F>(tag: &str, body: F)
 where
     F: FnOnce(Arc<PostgresPersistenceStore>),
 {
-    let (_node, conn_str) = start_pg(tag);
-    let store = connect_with_retry(&conn_str, tag);
+    let (_node, _conn_str, store) = boot_store(tag);
 
     body(store);
     // `node` drops here, stopping the container.
@@ -138,8 +191,7 @@ pub fn with_pg_and_conn<F>(tag: &str, body: F)
 where
     F: FnOnce(Arc<PostgresPersistenceStore>, String),
 {
-    let (_node, conn_str) = start_pg(tag);
-    let store = connect_with_retry(&conn_str, tag);
+    let (_node, conn_str, store) = boot_store(tag);
 
     body(store, conn_str);
     // `node` drops here, stopping the container.

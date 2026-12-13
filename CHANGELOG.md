@@ -26,7 +26,7 @@ Version headings are dated at publish time. A version with no date and the
   starts. The testcontainers `watchdog` feature is removed from the dev-dependencies (it pulled in
   `conquer-once`, which panicked during parallel first starts); as a side effect, Ctrl-C no longer
   auto-reaps test containers. Store construction is also retried (up to 30 s) on r2d2 pool-build
-  timeouts under Docker load; other errors still fail immediately. Test-only; no production code changed.
+  timeouts under Docker load; other errors still fail immediately. At most 8 test containers boot at once. Test-only; no production code changed.
 
 ## [0.4.0] — 2026-09-20
 
